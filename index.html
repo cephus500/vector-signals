@@ -14,6 +14,7 @@ button,select{background:#252a30;color:#eee;border:0;border-radius:8px;padding:7
 <div class="card"><div class="l">Data freshness</div><div class="big" id="fresh">-</div><div class="m" id="quota"></div></div>
 <div class="card"><div class="l">Paper balance (simulated)</div><div class="big" id="bal">$100.00</div><div class="m" id="ps">0 paper trades</div></div></div>
 <div class="card wait" id="sig"><div class="l">Status</div><div class="big" id="sm">WAIT</div><div class="m" id="ss">Collecting data. Needs about 40 seconds before features start.</div></div>
+<div class="card" style="border:2px solid #8b5cf6"><div class="l">ABSORPTION EXPERIMENT (the one agreed theory, frozen rules, research only)</div><div id="ab" class="m">starting...</div></div>
 <div class="card"><div class="l">Market intelligence (research model status: unvalidated)</div><div id="mi" class="m">warming up...</div></div>
 <div class="card"><div class="l" style="margin-bottom:6px">Controls</div><button id="bs">Enable sound</button><button id="bt">Test alert</button><button id="bp">Pause</button><button id="be">Export data (gzip)</button>
 <div class="m">Reaction delay <select data-cfg="delayS"><option>0</option><option>5</option><option selected>10</option><option>15</option><option>20</option></select>s
@@ -92,7 +93,7 @@ function connect(){const ws=new WebSocket("wss://ws-feed.exchange.coinbase.com")
   else if(d.type==="ticker"&&d.best_bid){const c={bid:+d.best_bid,ask:+d.best_ask,bq:+d.best_bid_size,aq:+d.best_ask_size};
    if(S.prev)S.ofiAcc+=ofiEvent(S.prev,c);S.prev=c;S.cur=c;rec("quotes",{t:now,te:Date.parse(d.time)||null,bid:c.bid,ask:c.ask,bq:c.bq,aq:c.aq,seq:d.sequence})}
   else if(d.type==="match"||d.type==="last_match"){const g=tradeGap(S.lastId,d.trade_id);if(g&&d.type==="match"){S.missingTrades+=g;addGap(now-1,now+2600,"missing "+g+" trades")}S.lastId=d.trade_id;
-   const side=d.side==="buy"?-1:1;S.trAcc.push([now,+d.size,side]);rec("trades",{t:now,te:Date.parse(d.time)||null,id:d.trade_id,px:+d.price,sz:+d.size,side})}};
+   const side=d.side==="buy"?-1:1;S.trAcc.push([now,+d.size,side]);absTrade(now,+d.price,+d.size,side);rec("trades",{t:now,te:Date.parse(d.time)||null,id:d.trade_id,px:+d.price,sz:+d.size,side})}};
  ws.onclose=()=>{S.wsOpen=false;S.reconnects++;S.lostAt=Date.now();setTimeout(connect,2000)};ws.onerror=()=>ws.close()}
 // ---- per-second features ----
 let lastSec=0;
@@ -121,7 +122,7 @@ function tick(){const now=Date.now();if(S.paused||!S.cur||!S.book.bids.size)retu
  detect(now,f);labelPending(now);render(now)}
 function detect(now,f){if(now-S.lastSig<CFG.cool*1000)return;
  if(Math.abs(f.p)>=CFG.sigThresh&&f.persist>=0.7&&f.spreadPct<0.02&&f.liqDepl>-0.3){const d=f.p>0?1:-1;
-  const s={t:now,d,p:f.p,persist:f.persist,px:S.cur.ask,hold:CFG.holdS,expires:now+CFG.lifeS*1000,delay:CFG.delayS,idx:S.path.length-1,out:null};
+  const s={t:now,d,p:f.p,persist:f.persist,px:S.cur.ask,hold:CFG.holdS,expires:now+CFG.lifeS*1000,delay:CFG.delayS,idx:S.path.length-1,out:null,real:S.bal>=CFG.stake};
   S.sig=s;S.sigs.unshift(s);S.lastSig=now;rec("sigs",{t:now,sig:{d,p:f.p,persist:f.persist,px:s.px}});beep(d>0?880:440)}}
 function labelPending(now){ // label observations that are old enough (>= 140s) and not yet labeled; path indices shift as path trims, so use time search
  const P=S.path;if(P.length<150)return;const t0=P[0].t;
@@ -135,7 +136,7 @@ function labelPending(now){ // label observations that are old enough (>= 140s) 
 // ---- signal outcomes/paper ----
 function trackSig(now){const s=S.sig;for(const x of S.sigs.slice(0,6)){if(x.closed)continue;const el=(now-x.t)/1000;if(el<x.delay)continue;
   if(!x.entry){x.entry=x.d>0?S.cur.ask:S.cur.bid;x.te=now}const px=x.d>0?S.cur.bid:S.cur.ask;const mv=x.d*(px/x.entry-1)*100;
-  if(mv<=-CFG.liq||(now-x.te)/1000>=x.hold){const net=mv<=-CFG.liq?-CFG.liq-CFG.cost:mv-CFG.cost;x.pl=paperPnL(CFG.stake,CFG.mult,net);x.closed=1;S.bal+=x.pl;S.pn++;if(x.pl>0)S.pw++}}}
+  if(mv<=-CFG.liq||(now-x.te)/1000>=x.hold){const net=mv<=-CFG.liq?-CFG.liq-CFG.cost:mv-CFG.cost;x.pl=paperPnL(CFG.stake,CFG.mult,net);x.closed=1;S.un=(S.un||0)+1;S.ubal=(S.ubal||0)+x.pl;if(x.pl>0)S.uw=(S.uw||0)+1;if(x.real){S.bal=Math.max(0,S.bal+x.pl);S.pn++;if(x.pl>0)S.pw++}}}}
 setInterval(()=>{if(S.cur&&!S.paused)trackSig(Date.now())},1000);
 setInterval(tick,1000);
 function beep(f){if(!S.sound)return;try{const a=new(window.AudioContext||window.webkitAudioContext)(),o=a.createOscillator(),g=a.createGain();o.frequency.value=f;o.connect(g);g.connect(a.destination);g.gain.value=.15;o.start();o.stop(a.currentTime+.25)}catch(e){}}
@@ -151,7 +152,7 @@ function render(now){const f=S.f;if(!f)return;const c=S.cur,age=(now-S.lastMsg)/
  const s=S.sig,box=$("sig");if(s&&now<s.expires){const L=s.d>0;box.className="card "+(L?"long":"short");$("sm").textContent=(L?"LONG / UP":"SHORT / DOWN")+" research idea";$("sm").className="big "+(L?"g":"r");
   {const left=Math.max(0,(s.expires-now)/1000);const c=left>10?"#22c55e":left>5?"#f59e0b":"#ef4444";$("ss").innerHTML=`<div id=exp style="margin:10px 0;padding:14px;border:3px solid ${c};border-radius:12px;background:${c}22;text-align:center"><div style="font-size:14px;letter-spacing:.1em;color:${c};font-weight:700">SIGNAL EXPIRES IN</div><div style="font-size:64px;line-height:1.1;font-weight:800;color:${c};font-variant-numeric:tabular-nums">${left.toFixed(0)}s</div></div>Order-flow pressure ${s.p.toFixed(2)}, persistence ${(s.persist*100).toFixed(0)}%. Experimental hold ${s.hold}s after entry. UNVALIDATED.`}}
  else{box.className="card wait";$("sm").textContent="WAIT";$("sm").className="big";$("ss").textContent=s?"Last idea expired. Do not chase it.":"No validated opportunity. This is the normal state."}
- $("bal").textContent="$"+S.bal.toFixed(2);$("ps").textContent=S.pn+" paper trades, "+S.pw+" wins";
+ $("bal").textContent="$"+S.bal.toFixed(2);$("ps").textContent=S.pn+" paper trades, "+S.pw+" wins (stops at $0). Unrestricted benchmark: "+(S.un||0)+" trades, P&L $"+(S.ubal||0).toFixed(2);
  const up=(now-S.t0)/1000;const bps=S.bytes/Math.max(1,up);
  $("st").innerHTML=`Storage: <b class="${S.idb.startsWith("OK")?"g":"r"}">${S.idb}</b> | rows ${Object.entries(S.counts).filter(([k])=>STORES.includes(k)).map(([k,v])=>k+" "+v).join(", ")} | flush errors ${S.flushErr}<br>Labels completed this session: ${S.labels} | est. growth ${(bps*86400/1048576).toFixed(0)} MB/day at this rate (estimate from this session)`;
  const rows=Object.entries(S.labelAgg).filter(([k,v])=>v.n>=20&&k.includes("_d"+$("dsel").value+"_h"+$("hsel").value));
@@ -166,5 +167,39 @@ $("be").onclick=async()=>{await flush();if(!db)return alert("Storage unavailable
  const a=document.createElement("a");a.href=URL.createObjectURL(out);a.download=name;a.click()};
 $("dsel").onchange=$("hsel").onchange=()=>render(Date.now());
 document.querySelectorAll("[data-cfg]").forEach(el=>el.onchange=()=>{CFG[el.dataset.cfg]=+el.value});
-verifyStorage().then(()=>{connect()});
+verifyStorage().then(async()=>{try{if(db){const all=await req(db.transaction("sigs").objectStore("sigs").getAll());for(const r of all){if(r.k==="absres")AB.res.push(r.r);if(r.k==="absev")AB.cnt[r.kind]=(AB.cnt[r.kind]||0)+1}}}catch(e){}connect()});
+// ===== ABSORPTION EXPERIMENT (frozen protocol, Report #10 agreement) =====
+const AB={cfg:{flush:0.15,share:0.75,extra:0.02,hold:60,cost:0.03,wipe:0.10,delays:[10,20],cool:120},trades:[],open:[],res:[],last:{},cnt:{},lastRnd:0,startedAt:Date.now()};
+const midAt=(P,t)=>{for(let i=P.length-1;i>=0;i--)if(P[i].t<=t){return (P[i].bid+P[i].ask)/2}return null};
+function absTrade(t,px,sz,side){AB.trades.push([t,px,sz,side]);if(AB.trades.length>6000)AB.trades.splice(0,1500)}
+function absSchedule(kind,dir,now,vol){const hr=new Date(now).getUTCHours();for(const d of AB.cfg.delays)AB.open.push({k:kind,dir,t:now,delay:d,vol,hr,entry:null,te:0,closed:false})}
+function absScan(now){const P=S.path,C=AB.cfg;if(!S.cur||P.length<80||S.paused)return;
+ const pNow=midAt(P,now),p10=midAt(P,now-10000),p70=midAt(P,now-70000);if(!pNow||!p10||!p70)return;
+ const flushRet=(p10/p70-1)*100,vol60=Math.abs(flushRet);
+ // matched-random controls: every 30s a LONG and a SHORT entry, volatility stored for later matching
+ if(now-AB.lastRnd>=30000){AB.lastRnd=now;absSchedule("RND_L",1,now,vol60);absSchedule("RND_S",-1,now,vol60)}
+ if(Math.abs(flushRet)<C.flush)return;
+ const fdir=flushRet<0?-1:1; // direction of the flush; we trade the opposite
+ const w=AB.trades.filter(x=>x[0]>=now-10000);if(!w.length)return;
+ const tot=w.reduce((s,x)=>s+x[2],0),agg=w.filter(x=>x[3]===fdir).reduce((s,x)=>s+x[2],0);if(tot<=0)return;
+ const share=agg/tot,extra=fdir*(pNow/p10-1)*100*-1*-1; // extra move in flush direction (%), positive = kept going
+ const further=fdir*(pNow/p10-1)*100;
+ const isAbs=share>=C.share&&further<=C.extra;
+ const kind=isAbs?"ABS":"FLUSH_ONLY";if(now-(AB.last[kind]||0)<C.cool*1000)return;AB.last[kind]=now;AB.cnt[kind]=(AB.cnt[kind]||0)+1;
+ rec("sigs",{t:now,k:"absev",kind,flushRet,share,further,tot});
+ absSchedule(kind,-fdir,now,vol60);
+ if(isAbs){S.absEv={t:now,dir:-fdir,share,flushRet,further}}}
+function absTrack(now){const C=AB.cfg;if(!S.cur)return;for(const x of AB.open){if(x.closed)continue;
+  if(!x.entry){if(now-x.t<x.delay*1000)continue;x.entry=x.dir>0?S.cur.ask:S.cur.bid;x.te=now}
+  const px=x.dir>0?S.cur.bid:S.cur.ask,mv=x.dir*(px/x.entry-1)*100,wiped=mv<=-C.wipe;
+  if(wiped||now-x.te>=C.hold*1000){const net=(wiped?-C.wipe:mv)-C.cost;x.pl=paperPnL(CFG.stake,CFG.mult,net);x.gross=mv;x.wiped=wiped;x.closed=true;
+   const r={k:x.k,d:x.delay,dir:x.dir,pl:x.pl,wiped,vol:x.vol,hr:x.hr,t:x.t};AB.res.push(r);rec("sigs",{t:now,k:"absres",r})}}
+ AB.open=AB.open.filter(x=>!x.closed)}
+function absStats(k,d){const a=AB.res.filter(r=>r.k===k&&r.d===d);const n=a.length;if(!n)return null;const m=a.reduce((s,r)=>s+r.pl,0)/n;const sd=n>1?Math.sqrt(a.reduce((s,r)=>s+(r.pl-m)**2,0)/(n-1)):0;const se=sd/Math.sqrt(n);return{n,m,se,win:a.filter(r=>r.pl>0).length/n,wipe:a.filter(r=>r.wiped).length/n}}
+function absRender(){const el=document.getElementById("ab");if(!el)return;const f=s=>s?`n=${s.n}, mean ${s.m>=0?"+":""}$${s.m.toFixed(2)} (95% CI ${(s.m-1.96*s.se).toFixed(2)} to ${(s.m+1.96*s.se).toFixed(2)}), win ${(s.win*100).toFixed(0)}%, wiped ${(s.wipe*100).toFixed(0)}%`:"no results yet";
+ let h="";for(const d of AB.cfg.delays){h+=`<div style="margin-top:6px"><b>Entry delay ${d}s, hold ${AB.cfg.hold}s</b></div>`;for(const [k,l] of [["ABS","Absorption events (the theory)"],["FLUSH_ONLY","Flush without absorption (control)"],["RND_L","Random LONG every 30s (control)"],["RND_S","Random SHORT every 30s (control)"]])h+=`<div class="m">${l}: ${f(absStats(k,d))}</div>`}
+ const nAbs=AB.cnt.ABS||0,up=((Date.now()-AB.startedAt)/3600000).toFixed(1);
+ const s20=absStats("ABS",20);let verdict="INCONCLUSIVE: need 300 independent absorption events before judging.";if(s20&&s20.n>=300){verdict=(s20.m-1.96*s20.se>0&&s20.m>=1)?"Preliminary pass: still must beat volatility-matched random (not a validated edge)":"Does not meet the frozen pass bar (needs mean >= +$1 with a positive lower bound)"}
+ el.innerHTML=`<div class="m">Absorption events this session: <b>${nAbs}</b> of 300 needed (flush-only controls ${AB.cnt.FLUSH_ONLY||0}). Session uptime ${up}h. ${S.absEv?"Last absorption: "+new Date(S.absEv.t).toLocaleTimeString()+" -> idea "+(S.absEv.dir>0?"LONG":"SHORT")+" (flush "+S.absEv.flushRet.toFixed(2)+"%, aggressive share "+(S.absEv.share*100).toFixed(0)+"%)":"None yet. Rare by design."}</div>${h}<div class="m" style="margin-top:8px"><b>${verdict}</b></div><div class="m">Pass bar (frozen): mean net at least +$1 per $10, positive lower bound, better than matched random. Cost 0.03%, wipeout 0.10% are ASSUMED, not Trench-verified. Results are paper only and unvalidated.</div>`}
+setInterval(()=>{const n=Date.now();try{absScan(n);absTrack(n);absRender()}catch(e){S.absErr=String(e)}},1000);
 </script></body></html>
