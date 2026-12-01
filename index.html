@@ -91,7 +91,7 @@ function connect(){const ws=new WebSocket("wss://ws-feed.exchange.coinbase.com")
   if(d.type==="snapshot"){S.book={bids:new Map(d.bids.slice(0,300).map(x=>[+x[0],+x[1]])),asks:new Map(d.asks.slice(0,300).map(x=>[+x[0],+x[1]]))}}
   else if(d.type==="l2update")applyL2(S.book,d.changes);
   else if(d.type==="ticker"&&d.best_bid){const c={bid:+d.best_bid,ask:+d.best_ask,bq:+d.best_bid_size,aq:+d.best_ask_size};
-   if(S.prev)S.ofiAcc+=ofiEvent(S.prev,c);S.prev=c;S.cur=c;rec("quotes",{t:now,te:Date.parse(d.time)||null,bid:c.bid,ask:c.ask,bq:c.bq,aq:c.aq,seq:d.sequence})}
+   if(S.prev)S.ofiAcc+=ofiEvent(S.prev,c);S.prev=c;S.cur=c;if(typeof absTrack==="function")absTrack(now);rec("quotes",{t:now,te:Date.parse(d.time)||null,bid:c.bid,ask:c.ask,bq:c.bq,aq:c.aq,seq:d.sequence})}
   else if(d.type==="match"||d.type==="last_match"){const g=tradeGap(S.lastId,d.trade_id);if(g&&d.type==="match"){S.missingTrades+=g;addGap(now-1,now+2600,"missing "+g+" trades")}S.lastId=d.trade_id;
    const side=d.side==="buy"?-1:1;S.trAcc.push([now,+d.size,side]);absTrade(now,+d.price,+d.size,side);rec("trades",{t:now,te:Date.parse(d.time)||null,id:d.trade_id,px:+d.price,sz:+d.size,side})}};
  ws.onclose=()=>{S.wsOpen=false;S.reconnects++;S.lostAt=Date.now();setTimeout(connect,2000)};ws.onerror=()=>ws.close()}
@@ -169,37 +169,44 @@ $("dsel").onchange=$("hsel").onchange=()=>render(Date.now());
 document.querySelectorAll("[data-cfg]").forEach(el=>el.onchange=()=>{CFG[el.dataset.cfg]=+el.value});
 verifyStorage().then(async()=>{try{if(db){const all=await req(db.transaction("sigs").objectStore("sigs").getAll());for(const r of all){if(r.k==="absres")AB.res.push(r.r);if(r.k==="absev")AB.cnt[r.kind]=(AB.cnt[r.kind]||0)+1}}}catch(e){}connect()});
 // ===== ABSORPTION EXPERIMENT (frozen protocol, Report #10 agreement) =====
-const AB={cfg:{flush:0.15,share:0.75,extra:0.02,hold:60,cost:0.03,wipe:0.10,delays:[10,20],cool:120},trades:[],open:[],res:[],last:{},cnt:{},lastRnd:0,startedAt:Date.now()};
+const AB={cfg:{flush:0.15,share:0.75,extra:0.02,hold:60,cost:0.03,wipe:0.10,delays:[10,20],cool:120,costs:[0,0.02,0.03,0.05,0.07]},cluster:0,lastEv:0,trades:[],open:[],res:[],last:{},cnt:{},lastRnd:0,startedAt:Date.now()};
 const midAt=(P,t)=>{for(let i=P.length-1;i>=0;i--)if(P[i].t<=t){return (P[i].bid+P[i].ask)/2}return null};
 function absTrade(t,px,sz,side){AB.trades.push([t,px,sz,side]);if(AB.trades.length>6000)AB.trades.splice(0,1500)}
-function absSchedule(kind,dir,now,vol){const hr=new Date(now).getUTCHours();for(const d of AB.cfg.delays)AB.open.push({k:kind,dir,t:now,delay:d,vol,hr,entry:null,te:0,closed:false})}
+function absSchedule(kind,dir,now,vol,cl,tr5,ev){const hr=new Date(now).getUTCHours();for(const d of AB.cfg.delays)AB.open.push({k:kind,dir,t:now,delay:d,vol,hr,cl,tr5,ev,entry:null,te:0,closed:false})}
 function absScan(now){const P=S.path,C=AB.cfg;if(!S.cur||P.length<80||S.paused)return;
- const pNow=midAt(P,now),p10=midAt(P,now-10000),p70=midAt(P,now-70000);if(!pNow||!p10||!p70)return;
- const flushRet=(p10/p70-1)*100,vol60=Math.abs(flushRet);
- // matched-random controls: every 30s a LONG and a SHORT entry, volatility stored for later matching
- if(now-AB.lastRnd>=30000){AB.lastRnd=now;absSchedule("RND_L",1,now,vol60);absSchedule("RND_S",-1,now,vol60)}
+ const pNow=midAt(P,now),p10=midAt(P,now-10000),p70=midAt(P,now-70000),p5m=midAt(P,now-300000);if(!pNow||!p10||!p70)return;
+ const flushRet=(p10/p70-1)*100,vol60=Math.abs(flushRet),tr5=p5m?(pNow/p5m-1)*100:null;
+ if(now-AB.lastRnd>=30000){AB.lastRnd=now;const cl="r"+Math.floor(now/300000);absSchedule("RND_L",1,now,vol60,cl,tr5,null);absSchedule("RND_S",-1,now,vol60,cl,tr5,null)}
  if(Math.abs(flushRet)<C.flush)return;
- const fdir=flushRet<0?-1:1; // direction of the flush; we trade the opposite
+ const fdir=flushRet<0?-1:1; // flush direction; we trade the opposite
  const w=AB.trades.filter(x=>x[0]>=now-10000);if(!w.length)return;
  const tot=w.reduce((s,x)=>s+x[2],0),agg=w.filter(x=>x[3]===fdir).reduce((s,x)=>s+x[2],0);if(tot<=0)return;
- const share=agg/tot,extra=fdir*(pNow/p10-1)*100*-1*-1; // extra move in flush direction (%), positive = kept going
- const further=fdir*(pNow/p10-1)*100;
- const isAbs=share>=C.share&&further<=C.extra;
- const kind=isAbs?"ABS":"FLUSH_ONLY";if(now-(AB.last[kind]||0)<C.cool*1000)return;AB.last[kind]=now;AB.cnt[kind]=(AB.cnt[kind]||0)+1;
- rec("sigs",{t:now,k:"absev",kind,flushRet,share,further,tot});
- absSchedule(kind,-fdir,now,vol60);
- if(isAbs){S.absEv={t:now,dir:-fdir,share,flushRet,further}}}
+ const share=agg/tot;
+ // PRIMARY (frozen in Report #11): maximum additional adverse excursion in the flush direction over the whole 10s window (trade prices + 1s mids)
+ let maxExc=0;for(const x of w)maxExc=Math.max(maxExc,fdir*(x[1]/p10-1)*100);for(const q of P){if(q.t>=now-10000)maxExc=Math.max(maxExc,fdir*(((q.bid+q.ask)/2)/p10-1)*100)}
+ const endpoint=fdir*(pNow/p10-1)*100; // diagnostic only
+ if(now-AB.lastEv<C.cool*1000)return; // global cooldown across ABS and FLUSH_ONLY
+ if(now-AB.lastEv>300000)AB.cluster++;AB.lastEv=now; // events within 300s of the previous one share a cluster
+ const isAbs=share>=C.share&&maxExc<=C.extra;const kind=isAbs?"ABS":"FLUSH_ONLY";const ev=kind+"#"+now;AB.cnt[kind]=(AB.cnt[kind]||0)+1;
+ rec("sigs",{t:now,k:"absev",kind,flushRet,share,maxExc,endpoint,tot,cl:AB.cluster});
+ absSchedule(kind,-fdir,now,vol60,"c"+AB.cluster,tr5,ev);
+ if(isAbs){S.absEv={t:now,dir:-fdir,share,flushRet,further:maxExc}}}
 function absTrack(now){const C=AB.cfg;if(!S.cur)return;for(const x of AB.open){if(x.closed)continue;
   if(!x.entry){if(now-x.t<x.delay*1000)continue;x.entry=x.dir>0?S.cur.ask:S.cur.bid;x.te=now}
   const px=x.dir>0?S.cur.bid:S.cur.ask,mv=x.dir*(px/x.entry-1)*100,wiped=mv<=-C.wipe;
   if(wiped||now-x.te>=C.hold*1000){const net=(wiped?-C.wipe:mv)-C.cost;x.pl=paperPnL(CFG.stake,CFG.mult,net);x.gross=mv;x.wiped=wiped;x.closed=true;
-   const r={k:x.k,d:x.delay,dir:x.dir,pl:x.pl,wiped,vol:x.vol,hr:x.hr,t:x.t};AB.res.push(r);rec("sigs",{t:now,k:"absres",r})}}
+   const r={k:x.k,d:x.delay,dir:x.dir,pl:x.pl,g:mv,wiped,vol:x.vol,hr:x.hr,tr5:x.tr5,cl:x.cl,ev:x.ev,t:x.t,paths:"quote-level"};AB.res.push(r);rec("sigs",{t:now,k:"absres",r})}}
  AB.open=AB.open.filter(x=>!x.closed)}
-function absStats(k,d){const a=AB.res.filter(r=>r.k===k&&r.d===d);const n=a.length;if(!n)return null;const m=a.reduce((s,r)=>s+r.pl,0)/n;const sd=n>1?Math.sqrt(a.reduce((s,r)=>s+(r.pl-m)**2,0)/(n-1)):0;const se=sd/Math.sqrt(n);return{n,m,se,win:a.filter(r=>r.pl>0).length/n,wipe:a.filter(r=>r.wiped).length/n}}
-function absRender(){const el=document.getElementById("ab");if(!el)return;const f=s=>s?`n=${s.n}, mean ${s.m>=0?"+":""}$${s.m.toFixed(2)} (95% CI ${(s.m-1.96*s.se).toFixed(2)} to ${(s.m+1.96*s.se).toFixed(2)}), win ${(s.win*100).toFixed(0)}%, wiped ${(s.wipe*100).toFixed(0)}%`:"no results yet";
+function absStats(k,d,cost){cost=cost==null?AB.cfg.cost:cost;const a=AB.res.filter(r=>r.k===k&&r.d===d);const n=a.length;if(!n)return null;
+ const pl=r=>r.g==null?r.pl:paperPnL(CFG.stake,CFG.mult,(r.wiped?-AB.cfg.wipe:r.g)-cost);const v=a.map(pl);const m=v.reduce((s,x)=>s+x,0)/n;
+ const cl={};a.forEach((r,i)=>{const c=r.cl||("i"+i);cl[c]=(cl[c]||0)+(v[i]-m)});const nc=Object.keys(cl).length;
+ const se=Math.sqrt(Object.values(cl).reduce((s,x)=>s+x*x,0))/n*(nc>1?Math.sqrt(nc/(nc-1)):1);
+ return{n,nc,m,se,win:v.filter(x=>x>0).length/n,wipe:a.filter(r=>r.wiped).length/n}}
+function absRender(){const el=document.getElementById("ab");if(!el)return;const f=s=>s?`n=${s.n}, mean ${s.m>=0?"+":""}$${s.m.toFixed(2)} (cluster-robust 95% CI ${(s.m-1.96*s.se).toFixed(2)} to ${(s.m+1.96*s.se).toFixed(2)}, ${s.nc} clusters), win ${(s.win*100).toFixed(0)}%, wiped ${(s.wipe*100).toFixed(0)}%`:"no results yet";
  let h="";for(const d of AB.cfg.delays){h+=`<div style="margin-top:6px"><b>Entry delay ${d}s, hold ${AB.cfg.hold}s</b></div>`;for(const [k,l] of [["ABS","Absorption events (the theory)"],["FLUSH_ONLY","Flush without absorption (control)"],["RND_L","Random LONG every 30s (control)"],["RND_S","Random SHORT every 30s (control)"]])h+=`<div class="m">${l}: ${f(absStats(k,d))}</div>`}
+ let sens="";for(const c of AB.cfg.costs){const s=absStats("ABS",20,c);sens+=`<div class="m">Cost ${c}% ($${(c*10).toFixed(1)}/trade), ABS @20s: ${s?`mean ${s.m>=0?"+":""}$${s.m.toFixed(2)}, CI ${(s.m-1.96*s.se).toFixed(2)} to ${(s.m+1.96*s.se).toFixed(2)} (n=${s.n})`:"no results yet"}</div>`}
  const nAbs=AB.cnt.ABS||0,up=((Date.now()-AB.startedAt)/3600000).toFixed(1);
  const s20=absStats("ABS",20);let verdict="INCONCLUSIVE: need 300 independent absorption events before judging.";if(s20&&s20.n>=300){verdict=(s20.m-1.96*s20.se>0&&s20.m>=1)?"Preliminary pass: still must beat volatility-matched random (not a validated edge)":"Does not meet the frozen pass bar (needs mean >= +$1 with a positive lower bound)"}
- el.innerHTML=`<div class="m">Absorption events this session: <b>${nAbs}</b> of 300 needed (flush-only controls ${AB.cnt.FLUSH_ONLY||0}). Session uptime ${up}h. ${S.absEv?"Last absorption: "+new Date(S.absEv.t).toLocaleTimeString()+" -> idea "+(S.absEv.dir>0?"LONG":"SHORT")+" (flush "+S.absEv.flushRet.toFixed(2)+"%, aggressive share "+(S.absEv.share*100).toFixed(0)+"%)":"None yet. Rare by design."}</div>${h}<div class="m" style="margin-top:8px"><b>${verdict}</b></div><div class="m">Pass bar (frozen): mean net at least +$1 per $10, positive lower bound, better than matched random. Cost 0.03%, wipeout 0.10% are ASSUMED, not Trench-verified. Results are paper only and unvalidated.</div>`}
+ el.innerHTML=`<div class="m">Absorption events this session: <b>${nAbs}</b> of 300 needed (flush-only controls ${AB.cnt.FLUSH_ONLY||0}). Session uptime ${up}h. ${S.absEv?"Last absorption: "+new Date(S.absEv.t).toLocaleTimeString()+" -> idea "+(S.absEv.dir>0?"LONG":"SHORT")+" (flush "+S.absEv.flushRet.toFixed(2)+"%, aggressive share "+(S.absEv.share*100).toFixed(0)+"%)":"None yet. Rare by design."}</div>${h}<div class="m" style="margin-top:8px"><b>Cost sensitivity (primary = 0.03%)</b></div>${sens}<div class="m" style="margin-top:8px"><b>${verdict}</b></div><div class="m">Pass bar (frozen): mean net at least +$1 per $10, positive lower bound, better than matched random. Cost 0.03%, wipeout 0.10% are ASSUMED, not Trench-verified. Coinbase-based hypothetical simulation, NOT Trench performance. Barriers are checked on every quote update. Paper only, unvalidated.</div>`}
 setInterval(()=>{const n=Date.now();try{absScan(n);absTrack(n);absRender()}catch(e){S.absErr=String(e)}},1000);
 </script></body></html>
